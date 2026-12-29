@@ -1,33 +1,93 @@
-# Fork only, never part of the upstream pull request: builds server/Dockerfile from this branch and pushes the
-# image to Docker Hub. It runs on pushes to fork/** branches and by hand (workflow_dispatch).
+# Fork only, never part of an upstream pull request. This branch is the fork's default branch because GitHub runs
+# schedules from the default branch only. Once a day it fast-forwards main to upstream and, when upstream has a
+# release that is not on Docker Hub yet, builds that release and pushes it.
 #
-# One-time setup in the fork (Settings > Secrets and variables > Actions):
+# Secrets (Settings > Secrets and variables > Actions):
 #   DOCKERHUB_TOKEN  a Docker Hub access token with Read & Write on fabiozanela/observecraft
-#   gh secret set DOCKERHUB_TOKEN --repo fabiozanela/observecraft
+#   SYNC_DEPLOY_KEY  private half of a deploy key with write access to this repository. GITHUB_TOKEN cannot push
+#                    upstream commits that change files under .github/workflows.
+#
+# Turn it off once upstream publishes to Docker Hub itself:
+#   gh workflow disable docker-publish.yml --repo fabiozanela/observecraft
 name: docker-publish
 
 on:
-  push:
-    branches: ["fork/**"]
+  schedule:
+    # 06:17 in Brasilia
+    - cron: "17 9 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: Build and push even if the release is already on Docker Hub
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: docker-publish-${{ github.ref }}
-  cancel-in-progress: true
+  group: docker-publish
+  cancel-in-progress: false
 
 env:
+  UPSTREAM: observecraft/observecraft
   IMAGE: fabiozanela/observecraft
   DOCKERHUB_USERNAME: fabiozanela
-  # Upstream version this branch is based on, plus what the fork changes. Bump it with the base.
-  VERSION: 0.31.2-github-user-agent
 
 jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+      # Fast-forward only: a commit on the fork's main that upstream lacks fails the job instead of being lost.
+      - name: Fast-forward main to upstream
+        run: |
+          git fetch "https://github.com/$UPSTREAM.git" main
+          git merge --ff-only FETCH_HEAD
+          git push origin main
+
+  # Independent of sync: the image is built from the upstream release tag.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          tag=$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected release tag: $tag"
+            exit 1
+          fi
+          version=${tag#v}
+          status=$(curl -sS -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/$IMAGE/tags/$version")
+          case "$status" in
+            200) publish=false ;;
+            404) publish=true ;;
+            *) echo "::error::Docker Hub answered HTTP $status"; exit 1 ;;
+          esac
+          if [ "$FORCE" = "true" ]; then publish=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Upstream release $tag, publish=$publish" >> "$GITHUB_STEP_SUMMARY"
+
   publish:
+    needs: check
+    if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - name: Check the Docker Hub token is set
         env:
@@ -38,14 +98,17 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: refs/tags/v${{ env.VERSION }}
+          persist-credentials: false
+      - id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - id: tags
-        run: |
-          echo "list=$IMAGE:$VERSION,$IMAGE:sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -56,10 +119,13 @@ jobs:
           # amd64 only: arm64 would build under emulation and take hours.
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.tags.outputs.list }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
           labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ env.UPSTREAM }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
             org.opencontainers.image.licenses=MIT
           # A plain single-platform manifest, with no attestation entries next to it on Docker Hub.
           provenance: false
@@ -73,14 +139,12 @@ jobs:
       - name: Summary
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          TAGS: ${{ steps.tags.outputs.list }}
         run: |
           {
             echo "### Published to Docker Hub"
             echo
-            echo "Digest: \`$DIGEST\`"
+            echo "- \`$IMAGE:$VERSION\`"
+            echo "- \`$IMAGE:latest\`"
             echo
-            for tag in ${TAGS//,/ }; do
-              echo "- \`$tag\`"
-            done
+            echo "Digest: \`$DIGEST\`"
           } >> "$GITHUB_STEP_SUMMARY"
